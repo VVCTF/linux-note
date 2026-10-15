@@ -11,7 +11,7 @@ setenv gatewayip 192.168.1.1
 setenv netmask 255.255.255.0
 setenv serverip 192.168.1.241
 setenv bootcmd 'tftp 80800000 zImage; tftp 83000000 imx6ull-alient-emmc.dtb; bootz 80800000 - 83000000'
-setenv bootargs 'console=ttymxc0,115200 root=/dev/nfs nfsroot=192.168.1.241:/home/tf/linux/nfs/buildroot,vers=3,proto=tcp rw ip=192.168.1.50:192.168.1.241:192.168.1.1:255.255.255.0::eth0:off'
+setenv bootargs 'console=ttymxc0,115200 root=/dev/nfs nfsroot=192.168.1.241:/home/ctf/linux/nfs/rootfs,vers=3,proto=tcp rw ip=192.168.1.50:192.168.1.241:192.168.1.1:255.255.255.0::eth0:off'
 ```
 
 Home:
