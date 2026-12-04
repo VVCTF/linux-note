@@ -25,6 +25,7 @@ kobject 可以理解为“内核对象的最小管理单元”，它本身不代
 
 - 具体子系统对象（如 device、driver）通常“内嵌”一个 kobject
 - 子系统通过封装 kobject，获得统一注册、引用和目录导出能力
+- kobject通过parent指针进行相连，能够得知kobject的具体父子关系
 
 ### 1.1.2 kset 是什么
 
@@ -151,7 +152,7 @@ kobj_type 用于定义对象行为，不直接承担“链表连接”动作。�
 本章建立以下三个基础认知：
 
 - kobject 是设备模型的基本管理对象，重点是层级、引用计数和行为挂接
-- kset 是对象集合管理器，通过 list 与 entry 串接成员
+- kset 是对象集合管理器，通过 list 与 entry 串接成员，kset中同样存在kobj可通过其parent与其他kbobject建立层级关系
 - parent、kset、ktype 分别解决层级关系、集合关系、行为定义三个不同问题
 
 # 2 kobject 与 kset 的注册
@@ -379,8 +380,6 @@ MODULE_VERSION("1.0");
 ## 2.5 kset 注册示例
 
 ### 2.5.1 示例代码
-
-示例（基于你给出的代码，补充 `release` 与失败回滚）：
 
 ```c
 #include <linux/module.h>
@@ -867,7 +866,17 @@ fs_initcall(sysfs_init);
 - `/sys/bus`：体现设备和驱动所属的总线及匹配关系。
 - `/sys/class`：体现设备向用户空间提供的功能类别。
 
-## 3.6 小结
+## 3.6 创建目录的规律
+
+1. 无父目录、无 kset，则将在 sysfs 的根目录（即 /sys/）下创建目录
+
+2. 无父目录、有 kset，则将在 kset 下创建目录，并将 kobj 加入 kset.list
+
+3. 有父目录、无 kset，则将在 parent 下创建目录
+
+4. 有父目录、有 kset，则将在 parent 下创建目录，并将 kobj 加入 kset.list 
+
+## 3.7 小结
 
 引入设备模型后，内核使用统一的对象和关系管理设备生态：
 
@@ -1227,7 +1236,15 @@ MODULE_VERSION("1.0");
 - `struct kref` 和 `refcount_t` 的内部字段不属于驱动可依赖的接口，应使用 `kref_read()` 等公开 API 进行调试观察。
 - 存在 parent 关系时，退出和错误回滚必须遵循“子对象先于父对象”的顺序。
 
-## 4.5 小结
+## 4.5 kobj是如何释放的
+
+`kobject_create_and_add`创建kobject的时候会自动分配内存给kobject，同时也会放一个`kobj_type`进去，这个结构体中实现了object的release。
+
+`kobject_init_and_add`通过`kzalloc`分配内存再手动初始化创建的方法，则需要自己实现`kobj_type`结构体中的release函数，所有这个方法要求必须要在函数中放入kobj_type结构体。
+
+不管怎么说这两种方式最后都是需要使用kfree函数来释放内存的。
+
+## 4.6 小结
 
 `kref` 通过“持有引用才可使用、最后归还引用才释放”的规则管理对象生命周期：
 
@@ -1700,82 +1717,70 @@ echo 100 > /sys/my_kobject1/value2
 以下代码保留 `mykobj`、属性组和 `default_groups` 的组织方式，并将每个 value 属性的实现拆分为独立回调。
 
 ```c
-static ssize_t my_value1_show(struct kobject *kobj,
-                              struct kobj_attribute *attr, char *buf)
+#include <linux/module.h>
+#include <linux/kernel.h>
+#include <linux/kobject.h>
+#include <linux/sysfs.h>
+#include <linux/init.h>
+#include <linux/slab.h>
+#include <linux/string.h>
+#include <linux/kref.h>
+#include <linux/sysfs.h>
+
+struct mykobj {
+    struct kobject kobj;
+    int value1;
+    int value2;
+};
+
+struct mykobj *my_kobj1;
+
+static void my_kobj_release(struct kobject *kobj)
 {
-    struct mykobj *my_kobj;
-    int value;
+    struct mykobj *my_kobj = container_of(kobj, struct mykobj, kobj);
 
-    my_kobj = container_of(kobj, struct mykobj, kobj);
-
-    mutex_lock(&my_kobj->lock);
-    value = my_kobj->value1;
-    mutex_unlock(&my_kobj->lock);
-
-    return sysfs_emit(buf, "my value1 shows:%d\n", value);
+    kfree(my_kobj);
 }
 
-static ssize_t my_value1_store(struct kobject *kobj,
-                               struct kobj_attribute *attr,
-                               const char *buf, size_t count)
+static ssize_t my_value1_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
 {
-    struct mykobj *my_kobj;
-    int value;
-    int ret;
+    ssize_t count;
 
-    ret = kstrtoint(buf, 0, &value);
-    if (ret)
-        return ret;
+    struct mykobj *my_kobj = container_of(kobj, struct mykobj, kobj);
 
-    my_kobj = container_of(kobj, struct mykobj, kobj);
+    count = sprintf(buf, "my value1 shows:%d\n", my_kobj->value1);
+    return count;
+}
 
-    mutex_lock(&my_kobj->lock);
-    my_kobj->value1 = value;
-    mutex_unlock(&my_kobj->lock);
+static ssize_t my_value1_store(struct kobject *kobj, struct kobj_attribute *attr, const char *buf, size_t count)
+{
+    struct mykobj *my_kobj = container_of(kobj, struct mykobj, kobj);
+
+    sscanf(buf, "%d", &my_kobj->value1);
 
     return count;
 }
 
-static ssize_t my_value2_show(struct kobject *kobj,
-                              struct kobj_attribute *attr, char *buf)
+static ssize_t my_value2_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
 {
-    struct mykobj *my_kobj;
-    int value;
+    ssize_t count;
+    struct mykobj *my_kobj = container_of(kobj, struct mykobj, kobj);
 
-    my_kobj = container_of(kobj, struct mykobj, kobj);
-
-    mutex_lock(&my_kobj->lock);
-    value = my_kobj->value2;
-    mutex_unlock(&my_kobj->lock);
-
-    return sysfs_emit(buf, "my value2 shows:%d\n", value);
+    count = sprintf(buf, "my value2 shows:%d\n", my_kobj->value2);
+    return count;
 }
 
-static ssize_t my_value2_store(struct kobject *kobj,
-                               struct kobj_attribute *attr,
-                               const char *buf, size_t count)
+static ssize_t my_value2_store(struct kobject *kobj, struct kobj_attribute *attr, const char *buf, size_t count)
 {
-    struct mykobj *my_kobj;
-    int value;
-    int ret;
+    struct mykobj *my_kobj = container_of(kobj, struct mykobj, kobj);
 
-    ret = kstrtoint(buf, 0, &value);
-    if (ret)
-        return ret;
-
-    my_kobj = container_of(kobj, struct mykobj, kobj);
-
-    mutex_lock(&my_kobj->lock);
-    my_kobj->value2 = value;
-    mutex_unlock(&my_kobj->lock);
+    sscanf(buf, "%d", &my_kobj->value2);
 
     return count;
 }
 
-static struct kobj_attribute value1_attr =
-    __ATTR(value1, 0664, my_value1_show, my_value1_store);
-static struct kobj_attribute value2_attr =
-    __ATTR(value2, 0664, my_value2_show, my_value2_store);
+struct kobj_attribute value1_attr = __ATTR(value1, 0664, my_value1_show, my_value1_store);
+struct kobj_attribute value2_attr = __ATTR(value2, 0664, my_value2_show, my_value2_store);
 
 static struct attribute *my_kobj_attrs[] = {
     &value1_attr.attr,
@@ -1783,35 +1788,68 @@ static struct attribute *my_kobj_attrs[] = {
     NULL,
 };
 
-static ssize_t my_kobj_show(struct kobject *kobj,
-                            struct attribute *attr, char *buf)
+static const struct attribute_group my_kobj_attrs_group = {
+    .attrs = my_kobj_attrs,
+};
+
+static const struct attribute_group *my_kobj_groups[] = {
+    &my_kobj_attrs_group,
+    NULL,
+};
+
+static ssize_t my_kobj_show(struct kobject *kobj, struct attribute *attr, char *buf)
 {
-    struct kobj_attribute *kobj_attr;
+    ssize_t count;
 
-    kobj_attr = container_of(attr, struct kobj_attribute, attr);
-    if (!kobj_attr->show)
-        return -EIO;
+    struct kobj_attribute *kobj_attr = container_of(attr, struct kobj_attribute, attr);
 
-    return kobj_attr->show(kobj, kobj_attr, buf);
+    count = kobj_attr->show(kobj, kobj_attr, buf);
+
+    return count;
 }
 
-static ssize_t my_kobj_store(struct kobject *kobj,
-                             struct attribute *attr,
-                             const char *buf, size_t count)
+static ssize_t my_kobj_store(struct kobject *kobj, struct attribute *attr, const char *buf, size_t count)
 {
-    struct kobj_attribute *kobj_attr;
-
-    kobj_attr = container_of(attr, struct kobj_attribute, attr);
-    if (!kobj_attr->store)
-        return -EIO;
+    struct kobj_attribute *kobj_attr = container_of(attr, struct kobj_attribute, attr);
 
     return kobj_attr->store(kobj, kobj_attr, buf, count);
 }
 
-static const struct sysfs_ops my_kobj_sysfs_ops = {
+struct sysfs_ops my_kobj_sysfs_ops = {
     .show = my_kobj_show,
     .store = my_kobj_store,
 };
+
+static struct kobj_type mytype = {
+    .release = my_kobj_release,
+    .default_groups = my_kobj_groups,
+    .sysfs_ops = &my_kobj_sysfs_ops,
+};
+
+static int __init mykobject_init(void)
+{
+    int ret;
+
+    my_kobj1 = kzalloc(sizeof(struct mykobj), GFP_KERNEL);
+    my_kobj1->value1 = 1;
+    my_kobj1->value2 = 1;
+    ret = kobject_init_and_add(&my_kobj1->kobj, &mytype, NULL, "%s", "my_kobject1");
+
+    return 0;
+}
+
+static void __exit mykobject_exit(void)
+{
+    kobject_put(&my_kobj1->kobj);
+}
+
+module_init(mykobject_init);
+module_exit(mykobject_exit);
+
+MODULE_LICENSE("GPL");
+MODULE_AUTHOR("TF");
+MODULE_DESCRIPTION("kref and kobject demo module");
+MODULE_VERSION("1.0");
 ```
 
 ### 5.5.5 适用场景与注意事项
@@ -2535,7 +2573,7 @@ kobject_init(&dev->kobj, &device_ktype);
 
 在后续 `device_add()` 成功后，设备会在 `/sys/devices/` 层级中拥有实际目录。目录位置由 `dev->parent`、总线父设备及设备模型的 parent 解析规则共同确定；不能简单理解为在初始化时立即于 `/sys/device/` 创建目录。
 
-### 7.3.2 DMA、锁和资源管理成员
+### 7.3.2 DMA、锁和资源管理成员 （可忽略）
 
 `device_initialize()` 还会初始化设备运行期间需要的通用数据结构。不同内核版本的源码细节有所差异，典型工作包括：
 
@@ -2560,7 +2598,7 @@ set_dev_node(dev, -1);
 - `device_pm_init()`：初始化设备电源管理相关状态。
 - `set_dev_node(dev, -1)`：初始化 NUMA 节点信息为未指定状态，不是为设备分配主次设备号。
 
-### 7.3.3 MSI 与 device link 成员
+### 7.3.3 MSI 与 device link 成员 （可忽略）
 
 根据内核配置和版本，`device_initialize()` 还会初始化 MSI 与 device link 相关成员：
 

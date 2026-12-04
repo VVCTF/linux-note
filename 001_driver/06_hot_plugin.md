@@ -6,7 +6,7 @@
 
 ## 1.1 什么是热插拔
 
-热插拔机制建立在设备模型之上：设备、总线、驱动的注册与绑定发生在内核态，而设备节点的创建、外部脚本的执行通常需要在用户态完成，因为用户态更适合承载策略性、可配置的逻辑（例如按厂商 ID 加载特定驱动、按设备类型设置不同权限）。内核只负责机制，不负责策略；热插拔正是这一设计原则的具体体现。
+热插拔机制建立在设备模型之上：设备、总线、驱动的注册与绑定发生在内核态，而设备节点的创建、外部脚本的执行通常需要在用户态完成，因为用户态更适合承载策略性、可配置的逻辑（例如按厂商 ID 加载特定驱动、按设备类型设置不同权限）。内核只负责机制，不负责策略；热插拔正是这一设计原则的具体体现。热插拔是内核和用户之间通过调用用户空间程序实现交互来实现的。
 
 热插拔机制的基本结构可以概括为：
 
@@ -23,7 +23,7 @@
 
 `05_device_model.md` 介绍的设备模型中，`kobject` 是内核对象在 sysfs 中的最小管理单元。热插拔机制正是围绕 `kobject` 展开：当一个 `kobject` 被添加、移除或状态发生变化时，内核可以为其生成一个 uevent（用户空间事件），并通过某种通道把这个事件发送出去。
 
-用户空间存在多种不同的事件接收方式，其中最常见的是 udev 和 mdev。二者接收事件的通道不同，但都以“内核产生 uevent，用户态程序据此执行热插拔动作”为共同模型。
+用户空间存在多种不同的事件接收方式，其中最常见的是 udev 和 mdev。二者接收事件的通道不同，但都以“内核产生 uevent，用户态程序据此执行热插拔动作”为共同模型。mdev是udev的简化版本，X86上一般使用udev，udev是基于netlink机制实现的，通过监听内核发送的uevent来执行相应的热插拔事件。mdev基于uevent_helper机制来实现的，内核产生的uevent会调用uevent_helper所指的用户程序mdev来执行热插拔操作。
 
 ## 1.3 udev：基于 netlink 的热插拔机制
 
@@ -231,18 +231,29 @@ insmod uevent.ko
 实际执行结果如下：
 
 ```text
-[root@RK356X:/]# udevadm monitor &
-[root@RK356X:/]# monitor will print the received events for:
+# udevadm monitor &
+# monitor will print the received events for:
 UDEV - the event which udev sends out after rule processing
 KERNEL - the kernel uevent
 
-[root@RK356X:/]#
-[root@RK356X:/]# insmod uevent.ko
-[  182.874045] uevent: loading out-of-tree module taints kernel.
-KERNEL[182.289412] change   /mykset/mykoject01 (mykset)
-[root@RK356X:/]# KERNEL[182.295003] add      /module/uevent (module)
-UDEV  [182.299235] change   /mykset/mykoject01 (mykset)
-UDEV  [182.304163] add      /module/uevent (module)
+KERNEL[22.381643] change   /devices/platform/regulatory.0 (platform)
+KERNEL[25.530333] change   /devices/platform/regulatory.0 (platform)
+
+KERNEL[28.680324] change   /devices/platform/regulatory.0 (platform)
+# KERNEL[31.830336] change   /devices/platform/regulatory.0 (platform)
+KERNEL[34.980339] change   /devices/platform/regulatory.0 (platform)
+random: nonblocking pool is initialized
+
+#
+# cd /test/
+# ls
+uevent1.ko
+# insmod uevent1.ko
+KERNEL[64.926633] add      /module/uevent1 (module)
+KERNEL[64.927356] change   /my_kset/my_kobject1 (my_kset)
+# rmmod uevent1.ko
+KERNEL[71.558820] remove   /module/uevent1 (module)
+
 ```
 
 结果解读：
@@ -262,7 +273,7 @@ UDEV  [182.304163] add      /module/uevent (module)
 
 # 3 `kobject_uevent` 内部实现分析
 
-第二章的案例中，`mykoject01` 在调用 `kobject_init_and_add()` 之前先被设置了 `mykoject01->kset = mykset`。这一步不是可有可无的装饰：如果去掉这一行，`kobject_uevent()` 在 `udevadm monitor` 中将完全看不到对应事件。原因需要深入 `kobject_uevent()` 的实现才能说清楚，本章从源码角度逐段分析。
+第二章的案例中，`mykoject01` 在调用 `kobject_init_and_add()` 之前先被设置了 `mykoject01->kset = mykset`。这一步不是可有可无的装饰：如果去掉这一行，`kobject_uevent()` 在 `udevadm monitor` 中将完全看不到对应事件。原因需要深入 `kobject_uevent()` 的实现才能说清楚，本章从源码角度逐段分析。`uevent`是通过`netlink socket`发送给用户空间的应用程序的，而`netlink scoket`基于`kset`，需要`kset`中操作函数的`uevent`方法。
 
 ## 3.1 `kobject_uevent` 与 `kobject_uevent_env`
 
@@ -494,7 +505,7 @@ if (retval)
     goto exit;
 ```
 
-每次即将真正发送事件前，都会追加一个 `SEQNUM` 环境变量，其值来自全局原子计数器 `uevent_seqnum` 的自增结果。`SEQNUM` 让用户空间可以判断多个事件的先后顺序，即使它们的时间戳非常接近（如第二章截图中 `KERNEL` 事件与 `UDEV` 事件时间戳相差极小的情况）。
+每次即将真正发送事件前，都会追加一个 `SEQNUM` 环境变量，其值来自全局原子计数器 `uevent_seqnum` 的自增结果。`SEQNUM` 让用户空间可以判断多个事件的先后顺序，即使它们的时间戳非常接近（如第二章截图中 `KERNEL` 事件与 `UDEV` 事件时间戳相差极小的情况）。每次发送都需要有一个事件号。
 
 ## 3.12 事件发送的两条路径
 
@@ -537,7 +548,7 @@ retval = kobject_uevent_net_broadcast(kobj, env, action_string, devpath);
 #endif
 ```
 
-这一段只有内核编译时启用 `CONFIG_UEVENT_HELPER` 才会生效，对应第一章 1.4 节所述 mdev 事件通道。逻辑要点：
+这一段只有内核编译时启用 `CONFIG_UEVENT_HELPER` 才会生效，对应第一章 1.4 节所述 mdev 事件通道。内核中通过调用用户空间的`uevent_helper`程序来处理`uevent`事件，逻辑要点：
 
 - 只有 `uevent_helper[0]` 非空（即 `/proc/sys/kernel/hotplug` 被设置为某个可执行程序路径）且 `kobj_usermode_filter()` 未过滤该对象时，才会继续。
 - 补充 `HOME`、`PATH` 两个基础环境变量，保证被拉起的用户态程序有最基本的运行环境。
@@ -570,6 +581,8 @@ exit:
 # 4 `kset_uevent_ops`：定制事件过滤、内容与子系统名
 
 第三章分析 `kobject_uevent_env()` 时已经看到，`kset` 携带的 `uevent_ops` 在事件发送路径上被使用了三次：过滤事件（3.5 节）、确定 `SUBSYSTEM`（3.6 节）、补充自定义环境变量（3.9 节）。第二章的案例把 `kset_create_and_add()` 的 `uevent_ops` 参数传成了 `NULL`，因此这三处都走的是默认逻辑。本章补充 `uevent_ops` 的具体实现，观察同一个 `kset` 下的不同 `kobject` 如何通过它获得差异化的事件行为。
+
+`kset_create_and_add("my_kset", NULL, NULL);`中需完善`const struct kset_uevent_ops *u`。
 
 ## 4.1 `struct kset_uevent_ops`
 
@@ -812,6 +825,8 @@ MODULE_VERSION("1.0");
 - `kset_uevent_ops` 的回调签名在不同内核版本间存在是否携带 `kset` 参数的差异，编写驱动前应核对目标内核头文件中的实际定义。
 
 # 5 使用 netlink 监听内核 uevent 广播
+
+内核通过kobject_uevent发送广播以后，用户可以通过netlink来监听广播信号。
 
 ## 5.1 从 uevent 广播到用户空间监听
 
@@ -1490,6 +1505,14 @@ Target packages --->
 - 配置文件 `/etc/usbmount/usbmount.conf`；
 - 两个用于扩展的空目录：`/etc/usbmount/mount.d/` 与 `/etc/usbmount/umount.d/`。
 
+若内核版本过低，原生内核不支持exfat等文件系统，需要开启fuse。
+
+1. 内核中开启FUSE support。
+
+2. buildroot中搜索BR2_PACKAGE_EXFAT开启exfat(FUSE)
+
+3. 实现自动挂载需要修改usbmount.conf和usbmount.sh脚本
+
 ## A.3 配置文件 usbmount.conf
 
 `/etc/usbmount/usbmount.conf` 是 usbmount 的核心配置入口，常用配置项包括：
@@ -1531,5 +1554,3 @@ usbmount 的挂载点无需在配置文件中手工指定：设备被识别后�
 - `/etc/usbmount/usbmount.conf` 通过 `FILESYSTEMS`、`MOUNTOPTIONS`、`FS_MOUNTOPTIONS`、`VERBOSE` 等配置项，解决了第 8 章示例中文件系统类型写死、缺少调试日志等局限。
 - 设备默认按 `/media/usb0` ～ `/media/usb7` 顺序分配挂载点，天然支持多个存储设备同时挂载，不再需要像第 8.4.2 节那样自行处理挂载点冲突问题。
 - `/etc/usbmount/mount.d/`、`/etc/usbmount/umount.d/` 提供了标准化的挂载后/卸载前钩子脚本机制，通过 `UM_DEVICE`、`UM_MOUNTPOINT`、`UM_FILESYSTEM` 等环境变量向钩子脚本传递上下文，无需像第 8 章那样把所有逻辑直接写在 udev 规则调用的脚本中。
-
-
